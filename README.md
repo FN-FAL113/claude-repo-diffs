@@ -26,8 +26,6 @@ claude plugin install repo-diffs --marketplace FN-FAL113/claude-repo-diffs
 
 In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `FN-FAL113/claude-repo-diffs`, then Add plugin.
 
-While the repository is private, it installs only for people who can read it on GitHub and whose machine already holds a git credential for github.com (an SSH key, or `gh auth login` then `gh auth setup-git`).
-
 ## Use
 
 | Command | What it does |

@@ -1,0 +1,257 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import { labelFor, paneIdFor, parseFolderList, parseRequest, resolvePath } from '../hooks/args'
+import { parseDiff, parseStatus } from '../hooks/git'
+
+const API_DIFF = [
+  'diff --git a/app/Foo.php b/app/Foo.php',
+  'index 1111111..2222222 100644',
+  '--- a/app/Foo.php',
+  '+++ b/app/Foo.php',
+  '@@ -1,3 +1,3 @@',
+  ' <?php',
+  "-echo 'old';",
+  "+echo 'new';",
+  ' // end',
+  'diff --git a/old/Name.php b/new/Name.php',
+  'similarity index 100%',
+  'rename from old/Name.php',
+  'rename to new/Name.php',
+  'diff --git a/public/logo.png b/public/logo.png',
+  'index 3333333..4444444 100644',
+  'Binary files a/public/logo.png and b/public/logo.png differ',
+  'diff --git a/gone.txt b/gone.txt',
+  'deleted file mode 100644',
+  'index 5555555..0000000',
+  '--- a/gone.txt',
+  '+++ /dev/null',
+  '@@ -1 +0,0 @@',
+  '-bye',
+  '',
+].join('\n')
+
+const WEB_DIFF = [
+  'diff --git a/src/page.tsx b/src/page.tsx',
+  'new file mode 100644',
+  'index 0000000..6666666',
+  '--- /dev/null',
+  '+++ b/src/page.tsx',
+  '@@ -0,0 +1,2 @@',
+  '+export default function Page() {',
+  '+}',
+  '',
+].join('\n')
+
+test('a diff splits per file, with its status, counts and hunks', () => {
+  const files = parseDiff(API_DIFF)
+
+  expect(files.map(file => [file.status, file.path, file.added, file.removed])).toEqual([
+    ['M', 'app/Foo.php', 1, 1],
+    ['R', 'old/Name.php → new/Name.php', 0, 0],
+    ['M', 'public/logo.png', 0, 0],
+    ['D', 'gone.txt', 0, 1],
+  ])
+  expect(files[0]?.hunks.startsWith('@@ -1,3 +1,3 @@')).toBe(true)
+  expect(files[1]?.note).toBe('renamed, no content change')
+  expect(files[2]?.note).toBe('binary file')
+})
+
+test('a file past the budget keeps its counts and drops its hunks', () => {
+  const [file] = parseDiff(API_DIFF, 10)
+
+  expect(file?.hunks).toBe('')
+  expect(file?.note).toBe('2 changed lines, too long to show here')
+})
+
+test('status reads the branch, its drift and untracked files', () => {
+  const status = parseStatus(
+    '## feature/checkout...origin/feature/checkout [ahead 2, behind 1]\0R  new.ts\0old.ts\0?? notes.txt\0 M a.ts\0',
+  )
+
+  expect(status).toEqual({ branch: 'feature/checkout', ahead: 2, behind: 1, untracked: ['notes.txt'] })
+  expect(parseStatus('## No commits yet on main\0').branch).toBe('main')
+})
+
+test('the default_folders option lists folders, each with an optional label', () => {
+  expect(parseFolderList('')).toEqual([])
+  expect(parseFolderList('API=shop-api, shop-web\n~/tools,')).toEqual([
+    { label: 'API', path: 'shop-api' },
+    { label: null, path: 'shop-web' },
+    { label: null, path: '~/tools' },
+  ])
+})
+
+test('the arguments name folders, full and close', () => {
+  expect(parseRequest('')).toEqual({ action: 'open', isFull: false, paths: [] })
+  expect(parseRequest('full a "b c"')).toEqual({ action: 'open', isFull: true, paths: ['a', 'b c'] })
+  expect(parseRequest('close a')).toEqual({ action: 'close', isFull: false, paths: ['a'] })
+  expect(resolvePath('../x/./y', '/ws/a', '/home/u')).toBe('/ws/x/y')
+  expect(resolvePath('~/p', '/ws', '/home/u')).toBe('/home/u/p')
+  expect(labelFor('/ws/a/b', '/ws', '/home/u')).toBe('a/b')
+  expect(labelFor('/home/u/r', '/ws', '/home/u')).toBe('~/r')
+  expect(labelFor('/ws/repo', '/ws/repo/src', '/home/u')).toBe('repo')
+})
+
+test('a pane id is per folder, even for two folders of one name', () => {
+  const one = paneIdFor('/ws/a/repo')
+  expect(one).toMatch(/^diffs-repo-[0-9a-f]{6}$/)
+  expect(paneIdFor('/ws/b/repo')).not.toBe(one)
+  expect(paneIdFor('/ws/a/repo')).toBe(one)
+})
+
+const API = '/ws/shop-api'
+const WEB = '/ws/shop-web'
+
+// The world beneath the mod: three repos under /ws, panes kept in a list.
+function world(on: On) {
+  mock.clock(on)
+  mock.env(on, { HOME: '/home/u' })
+  const open: string[] = []
+  on('command.register', () => ({ value: { command: 'diffs' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.open', (_, e) => {
+    if (!open.includes(e.id)) open.push(e.id)
+
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_, e) => {
+    open.splice(open.indexOf(e.id), 1)
+
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({
+    value: open.map(id => ({ id, title: id, isShown: true, isFocused: false, isPlaced: true })),
+  }))
+  on('process.run', (_, e) => {
+    const cwd = e.init?.cwd ?? ''
+    const ok = (stdout: string) => ({
+      value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+    })
+    const repo = [API, WEB, '/home/u/tools'].find(dir => cwd === dir || cwd.startsWith(`${dir}/`))
+    if (repo === undefined) {
+      return {
+        value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository\n', isStdoutTruncated: false, isStderrTruncated: false },
+      }
+    }
+    if (e.argv.includes('rev-parse')) return ok(`${repo}\n`)
+    if (e.argv.includes('status')) {
+      return ok(repo === API ? '## main...origin/main [ahead 1]\0 M app/Foo.php\0?? notes.txt\0' : '## feature/x\0')
+    }
+
+    return ok(repo === API ? API_DIFF : repo === WEB ? WEB_DIFF : '')
+  })
+
+  return open
+}
+
+const diffs = (args: string) => ({
+  command: 'diffs',
+  args,
+  origin: { kind: 'composer' as const },
+  presentation: { isFullscreen: true, columns: 200 },
+})
+
+function pane(requestId: string, bodyColumns: number) {
+  return {
+    plugin: 'repo-diffs',
+    component: 'Pane',
+    requestId,
+    surface: 'terminal',
+    props: {
+      title: requestId,
+      isFocused: false,
+      bodyColumns,
+      placement: 'dock',
+      scroll: { offset: 0, bodyRows: 40 },
+      view: {},
+    },
+  } as const
+}
+
+const BOTH = { options: { default_folders: 'API=shop-api, Web app=shop-web' } }
+
+test('/diffs alone opens the default_folders side by side, wide or narrow', BOTH, async ($, on) => {
+  const open = world(on)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+
+  const ran = await $.command.run(diffs(''))
+  expect(ran.text).toBe('Opened API and Web app.')
+  expect(open).toEqual(['diffs'])
+
+  for (const bodyColumns of [160, 60]) {
+    const ui = await $.ui.mount(pane('diffs', bodyColumns))
+    await ui.press({ key: 'refresh' })
+
+    expect(await ui.find({ type: 'Text', text: /^API main/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Web app feature\/x/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /app\/Foo\.php/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /src\/page\.tsx/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /\?\? notes\.txt/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /binary file/ })).toBeDefined()
+    expect(await ui.find({ type: 'Code' })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('/diffs with folders opens a pane per repo and says which are not repos', async ($, on) => {
+  const open = world(on)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+
+  const ran = await $.command.run(
+    diffs('shop-api/app ~/tools nowhere shop-api'),
+  )
+  expect(ran.text).toBe(
+    [
+      'Opened shop-api.',
+      'Opened ~/tools.',
+      'Each folder has its own pane; switch between them on the tabs.',
+      'nowhere: not a git repository',
+    ].join('\n'),
+  )
+  expect(open).toEqual([paneIdFor(API), paneIdFor('/home/u/tools')])
+
+  const ui = await $.ui.mount(pane(paneIdFor(API), 120))
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ type: 'Text', text: /^shop-api main/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /app\/Foo\.php/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /src\/page\.tsx/ })).toBeUndefined()
+  await ui.unmount()
+
+  const tools = await $.ui.mount(pane(paneIdFor('/home/u/tools'), 120))
+  await tools.press({ key: 'refresh' })
+  expect(await tools.find({ type: 'Text', text: /No uncommitted changes/ })).toBeDefined()
+  await tools.unmount()
+})
+
+test('/diffs close closes one folder\'s pane, or all of them', BOTH, async ($, on) => {
+  const open = world(on)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await $.command.run(diffs(''))
+  await $.command.run(diffs(`${WEB} ~/tools`))
+  expect(open).toHaveLength(3)
+
+  expect((await $.command.run(diffs('close ~/tools'))).text).toBe('Closed 1 diffs pane.')
+  expect(open).toEqual(['diffs', paneIdFor(WEB)])
+
+  expect((await $.command.run(diffs('close'))).text).toBe('Closed 2 diffs panes.')
+  expect(open).toEqual([])
+})
+
+test('/diffs alone, with no default_folders, shows the repo the session runs in', async ($, on) => {
+  const open = world(on)
+  await $.session.start({ cwd: `${WEB}/src`, surface: 'terminal', isInteractive: true })
+
+  expect((await $.command.run(diffs(''))).text).toBe('Opened shop-web.')
+  expect(open).toEqual(['diffs'])
+})
+
+test('/diffs alone, outside a repo and with no default_folders, says what to do', async ($, on) => {
+  const open = world(on)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+
+  expect((await $.command.run(diffs(''))).text).toBe(
+    'This folder is not a git repository: name folders, as /diffs <folder> ..., or set the default_folders option.',
+  )
+  expect(open).toEqual([])
+})

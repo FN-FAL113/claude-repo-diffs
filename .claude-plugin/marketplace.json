@@ -1,0 +1,14 @@
+{
+  "name": "claude-repo-diffs",
+  "owner": {
+    "name": "Jeff",
+    "url": "https://github.com/FN-FAL113"
+  },
+  "plugins": [
+    {
+      "name": "repo-diffs",
+      "source": "./",
+      "description": "/diffs: panes with the uncommitted changes of your git repositories, beside the chat"
+    }
+  ]
+}

@@ -1,0 +1,349 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { FileChange, PaneSpec, RepoSpec, RepoView } from '../types'
+import { labelFor, paneIdFor, parseFolderList, parseRequest, resolvePath } from './args'
+import { parseDiff, parseStatus } from './git'
+
+// The pane `/diffs` opens with no folders: the `default_folders` option's
+// repos side by side, or the session's own repo.
+const DEFAULT_PANE = 'diffs'
+const MAX_PANES = 8
+const POLL_MS = 5000
+// Columns each repo needs before a pane puts them side by side.
+const COLUMNS_PER_REPO = 60
+const UNTRACKED_SHOWN = 30
+
+// Tools whose call can change a working tree.
+const WRITES = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash'])
+
+// Change a tag when its type changes shape: it declines what an earlier
+// version stored, which outlives a reload.
+const panesState = atom({ plugin: 'repo-diffs', key: 'panes' } as const, {}, { shape: 'panes-1' })
+const reposState = atom({ plugin: 'repo-diffs', key: 'repos' } as const, {}, { shape: 'repos-1' })
+
+// No index.lock: a refresh never collides with a git command of the person's.
+const GIT_ENV = { GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' }
+
+type Dollar = EngineInterface
+
+// What one load of the module keeps between refreshes; a reload starts over.
+const run = {
+  cwd: '',
+  // The `default_folders` option, as `register` received it.
+  defaultFolders: '',
+  isDirty: true,
+  isRunning: false,
+  lastRun: 0,
+  signatures: {} as Record<string, string>,
+}
+
+function firstLine(text: string): string {
+  return text.trim().split('\n')[0] || 'git failed'
+}
+
+function clock(ms: number): string {
+  const at = new Date(ms)
+  const two = (n: number) => String(n).padStart(2, '0')
+
+  return `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`
+}
+
+function git($: Dollar, dir: string, args: string[]) {
+  return $.process.run(['git', '-c', 'core.quotePath=false', ...args], {
+    cwd: dir,
+    env: GIT_ENV,
+    timeoutMs: 15000,
+  })
+}
+
+// The repo's top-level folder for a path inside it, or why there is none.
+async function topLevel($: Dollar, dir: string): Promise<{ dir: string } | { error: string }> {
+  try {
+    const found = await git($, dir, ['rev-parse', '--show-toplevel'])
+    if (found.exitCode !== 0) {
+      const reason = firstLine(found.stderr).replace(/^fatal: /, '')
+
+      return { error: reason.startsWith('not a git repository') ? 'not a git repository' : reason }
+    }
+
+    return { dir: found.stdout.trim() }
+  } catch {
+    return { error: 'no such folder' }
+  }
+}
+
+async function loadRepo($: Dollar, dir: string): Promise<Omit<RepoView, 'changedAt'>> {
+  const base = { dir, branch: '?', ahead: 0, behind: 0, files: [], untracked: [], error: null }
+
+  try {
+    const status = await git($, dir, ['status', '--porcelain=v1', '--branch', '--untracked-files=all', '-z'])
+    if (status.exitCode !== 0) return { ...base, error: firstLine(status.stderr) }
+    const summary = parseStatus(status.stdout)
+
+    const diff = await git($, dir, [
+      'diff', 'HEAD', '--no-color', '--no-ext-diff', '--find-renames',
+      '--src-prefix=a/', '--dst-prefix=b/',
+    ])
+    if (diff.exitCode !== 0) return { ...base, ...summary, error: firstLine(diff.stderr) }
+
+    return { ...base, ...summary, files: parseDiff(diff.stdout) }
+  } catch (error) {
+    return { ...base, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+// Reads each folder again and stores the ones whose changes moved. Only
+// folders some pane still names are kept.
+async function refresh($: Dollar, dirs: readonly string[]): Promise<void> {
+  if (run.isRunning || dirs.length === 0) return
+  run.isRunning = true
+  run.isDirty = false
+  try {
+    const loaded = await Promise.all([...new Set(dirs)].map(dir => loadRepo($, dir)))
+    const now = await $.clock.now()
+    run.lastRun = now
+    const changed: Record<string, RepoView> = {}
+    for (const view of loaded) {
+      const signature = JSON.stringify(view)
+      if (run.signatures[view.dir] === signature) continue
+      run.signatures[view.dir] = signature
+      changed[view.dir] = { ...view, changedAt: now }
+    }
+
+    const panes = await read($, panesState)
+    const named = new Set(Object.values(panes).flatMap(pane => pane.repos.map(repo => repo.dir)))
+    await update($, reposState, repos => {
+      const kept = Object.fromEntries(Object.entries(repos).filter(([dir]) => named.has(dir)))
+
+      return { ...kept, ...changed }
+    })
+  } finally {
+    run.isRunning = false
+  }
+}
+
+// The folders of the panes that are open now.
+async function openDirs($: Dollar): Promise<string[]> {
+  const [open, panes] = await Promise.all([$.ui.panes(), read($, panesState)])
+
+  return open.flatMap(pane => panes[pane.id]?.repos.map(repo => repo.dir) ?? [])
+}
+
+async function tick($: Dollar): Promise<void> {
+  if (run.isRunning) return
+  const now = await $.clock.now()
+  if (!run.isDirty && now - run.lastRun < POLL_MS) return
+  await refresh($, await openDirs($))
+}
+
+async function openPane($: Dollar, id: string, spec: PaneSpec, isFull: boolean) {
+  await update($, panesState, panes => ({ ...panes, [id]: spec }))
+
+  return $.ui.open(isFull ? { id, title: spec.title, placement: 'full' } : { id, title: spec.title })
+}
+
+// `/diffs [folder ...] [full]` and `/diffs close [folder ...]`.
+async function runDiffs($: Dollar, args: string): Promise<string> {
+  const request = parseRequest(args)
+  const home = (await $.env.get('HOME')) ?? ''
+  const notes: string[] = []
+
+  // The panes the request names: the default one, or one per repo.
+  const targets: { id: string; spec: PaneSpec }[] = []
+  if (request.paths.length === 0 && request.action === 'open') {
+    const configured = parseFolderList(run.defaultFolders)
+    const entries = configured.length > 0 ? configured : [{ label: null, path: '.' }]
+    const repos: RepoSpec[] = []
+    for (const entry of entries) {
+      const found = await topLevel($, resolvePath(entry.path, run.cwd, home))
+      if ('error' in found) {
+        notes.push(
+          configured.length > 0
+            ? `${entry.path}: ${found.error}`
+            : 'This folder is not a git repository: name folders, as /diffs <folder> ..., or set the default_folders option.',
+        )
+        continue
+      }
+      if (!repos.some(repo => repo.dir === found.dir)) {
+        repos.push({ dir: found.dir, label: entry.label ?? labelFor(found.dir, run.cwd, home) })
+      }
+    }
+    if (repos.length > 0) {
+      const title = repos.length === 1 ? repos[0]?.label.slice(-40) ?? 'Diffs' : 'Diffs'
+      targets.push({ id: DEFAULT_PANE, spec: { title, repos } })
+    }
+  } else if (request.paths.length > 0) {
+    for (const path of request.paths.slice(0, MAX_PANES)) {
+      const asked = resolvePath(path, run.cwd, home)
+      const found = await topLevel($, asked)
+      if ('error' in found) {
+        // A pane opened for a folder since removed can still be closed by name.
+        if (request.action === 'close') targets.push({ id: paneIdFor(asked), spec: { title: path, repos: [] } })
+        else notes.push(`${path}: ${found.error}`)
+        continue
+      }
+      const label = labelFor(found.dir, run.cwd, home)
+      const repo: RepoSpec = { dir: found.dir, label }
+      if (!targets.some(target => target.id === paneIdFor(found.dir))) {
+        targets.push({ id: paneIdFor(found.dir), spec: { title: label.slice(-40), repos: [repo] } })
+      }
+    }
+    if (request.paths.length > MAX_PANES) notes.push(`Only the first ${MAX_PANES} folders were used.`)
+  }
+
+  if (request.action === 'close') {
+    const open = await $.ui.panes()
+    const ids = request.paths.length === 0 ? open.map(pane => pane.id) : targets.map(target => target.id)
+    for (const id of ids) await $.ui.close({ id })
+    await update($, panesState, panes =>
+      Object.fromEntries(Object.entries(panes).filter(([id]) => !ids.includes(id))),
+    )
+
+    return [ids.length === 0 ? 'No diffs pane was open.' : `Closed ${ids.length} diffs pane${ids.length > 1 ? 's' : ''}.`, ...notes].join('\n')
+  }
+
+  const lines: string[] = []
+  for (const target of targets) {
+    const opened = await openPane($, target.id, target.spec, request.isFull)
+    const names = target.spec.repos.map(repo => repo.label).join(' and ')
+    lines.push(opened.isPlaced ? `Opened ${names}.` : `${names}: waiting for room (${opened.reason}).`)
+  }
+  run.isDirty = true
+  void refresh($, targets.flatMap(target => target.spec.repos.map(repo => repo.dir))).catch(() => undefined)
+  if (targets.length > 1) lines.push('Each folder has its own pane; switch between them on the tabs.')
+
+  return [...lines, ...notes].join('\n') || 'Nothing to open.'
+}
+
+export const register: Register = (on, options) => {
+  const folders = options.default_folders
+  run.defaultFolders = typeof folders === 'string' ? folders : ''
+
+  on('session.start', async ($, e, next) => {
+    run.cwd = e.cwd
+    await $.command.register({
+      name: 'diffs',
+      description: 'Uncommitted changes in panes: /diffs [folder ...] [full], /diffs close [folder ...]',
+    })
+    $.clock.every(1000, () => {
+      void tick($).catch(() => undefined)
+    })
+
+    return next(e)
+  })
+
+  on('command.run', { command: 'diffs' }, async ($, e) => ({
+    text: await runDiffs($, e.args),
+    isTextDisplayOnly: true,
+  }))
+
+  on('tool.call', async ($, e, next) => {
+    const result = await next(e)
+    if (WRITES.has(e.tool)) run.isDirty = true
+
+    return result
+  })
+
+  // Every pane of this plugin is a diffs pane: its spec says what it shows.
+  on('ui.render', { component: 'Pane' }, async ($, e) => {
+    const { Box, Button, Code, Text } = $.ui.resolve(e)
+    const [panes, repos] = await Promise.all([read($, panesState), read($, reposState)])
+    const spec = panes[e.requestId]
+    if (spec === undefined) {
+      return <Text dimColor>This pane lost what it showed. Run /diffs again.</Text>
+    }
+
+    const columns = e.props.bodyColumns
+    const count = spec.repos.length
+    const isSideBySide = count > 1 && columns >= COLUMNS_PER_REPO * count
+    const repoWidth = isSideBySide ? Math.floor((columns - 3 * (count - 1)) / count) : columns
+    const views = spec.repos.map(repo => ({ repo, view: repos[repo.dir] ?? null }))
+    const changedAt = Math.max(0, ...views.map(({ view }) => view?.changedAt ?? 0))
+
+    const statusColor = (status: FileChange['status']) =>
+      status === 'A' ? 'success' : status === 'D' ? 'error' : status === 'R' ? 'suggestion' : 'warning'
+
+    const renderFile = (dir: string, file: FileChange) => (
+      <Box key={`${dir}:${file.path}`} flexDirection="column" marginTop={1}>
+        <Text wrap="truncate-middle">
+          <Text color={statusColor(file.status)} bold>{file.status}</Text>
+          {' '}{file.path}{' '}
+          <Text color="success">+{file.added}</Text>{' '}
+          <Text color="error">-{file.removed}</Text>
+        </Text>
+        {file.hunks !== '' ? (
+          <Code source={file.hunks} format="diff" path={file.path} wrap={isSideBySide ? 'truncate-end' : 'wrap'} />
+        ) : (
+          <Text dimColor>  {file.note ?? ''}</Text>
+        )}
+      </Box>
+    )
+
+    const renderRepo = (repo: RepoSpec, view: RepoView | null) => {
+      if (view === null) {
+        return (
+          <Box key={repo.dir} flexDirection="column" width={repoWidth} flexShrink={0}>
+            <Text bold>{repo.label}</Text>
+            <Text dimColor>Reading git…</Text>
+          </Box>
+        )
+      }
+      const added = view.files.reduce((sum, file) => sum + file.added, 0)
+      const removed = view.files.reduce((sum, file) => sum + file.removed, 0)
+      const drift = [view.ahead > 0 ? `↑${view.ahead}` : '', view.behind > 0 ? `↓${view.behind}` : '']
+        .filter(Boolean)
+        .join(' ')
+      const isClean = view.files.length === 0 && view.untracked.length === 0
+
+      return (
+        <Box key={repo.dir} flexDirection="column" width={repoWidth} flexShrink={0}>
+          <Text wrap="truncate-end">
+            <Text bold>{repo.label}</Text>
+            <Text dimColor> {view.branch}{drift ? ` ${drift}` : ''}</Text>
+          </Text>
+          {view.error !== null ? (
+            <Text color="error">{view.error}</Text>
+          ) : isClean ? (
+            <Text dimColor>No uncommitted changes.</Text>
+          ) : (
+            <Text dimColor>
+              {view.files.length} changed, +{added} -{removed}
+              {view.untracked.length > 0 ? `, ${view.untracked.length} untracked` : ''}
+            </Text>
+          )}
+          {view.files.map(file => renderFile(repo.dir, file))}
+          {view.untracked.length > 0 && (
+            <Box key={`${repo.dir}:untracked`} flexDirection="column" marginTop={1}>
+              <Text dimColor>Untracked</Text>
+              {view.untracked.slice(0, UNTRACKED_SHOWN).map(path => (
+                <Text color="warning" wrap="truncate-middle">?? {path}</Text>
+              ))}
+              {view.untracked.length > UNTRACKED_SHOWN && (
+                <Text dimColor>and {view.untracked.length - UNTRACKED_SHOWN} more</Text>
+              )}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    return (
+      <Box flexDirection="column">
+        <Box justifyContent="space-between">
+          <Text dimColor wrap="truncate-end">
+            {changedAt === 0 ? 'Reading git…' : `Changed ${clock(changedAt)} · checks every 5 s`}
+          </Text>
+          <Button key="refresh" label="Refresh" hotkey="r" onPress={() => {
+              run.isDirty = true
+
+              return refresh($, spec.repos.map(repo => repo.dir))
+            }} />
+        </Box>
+        <Box overflowY="scroll" flexDirection={isSideBySide ? 'row' : 'column'} gap={isSideBySide ? 3 : 1}>
+          {views.map(({ repo, view }) => renderRepo(repo, view))}
+        </Box>
+      </Box>
+    )
+  })
+}

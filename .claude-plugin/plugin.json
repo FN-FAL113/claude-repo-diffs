@@ -1,0 +1,21 @@
+{
+  "name": "repo-diffs",
+  "version": "0.3.0",
+  "description": "/diffs: panes beside the Claude Code chat with the uncommitted changes of your git repositories, refreshed as files change",
+  "author": {
+    "name": "Jeff",
+    "url": "https://github.com/FN-FAL113"
+  },
+  "homepage": "https://github.com/FN-FAL113/claude-repo-diffs",
+  "repository": "https://github.com/FN-FAL113/claude-repo-diffs",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "default_folders": {
+      "type": "string",
+      "title": "Default folders",
+      "description": "What /diffs with no folders shows, side by side in one pane: git folders separated by commas, each optionally named as Label=path (relative to the session's folder, ~/..., or absolute). Empty: the repository the session runs in.",
+      "default": ""
+    }
+  }
+}

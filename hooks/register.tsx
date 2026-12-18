@@ -36,6 +36,8 @@ const run = {
   cwd: '',
   // The `default_folders` option, as `register` received it.
   defaultFolders: '',
+  // The `reopen_last` option: reopen a folder's last panes as a session starts.
+  reopenLast: true,
   isDirty: true,
   // The refresh under way, if any: its number and when it started.
   running: null as { id: number; startedAt: number } | null,
@@ -264,6 +266,50 @@ async function ensureTimer($: Dollar): Promise<void> {
   })
 }
 
+// The panes last open in each folder sessions start in, kept across sessions
+// under `last:<folder>`, so the next session there opens them again.
+type Remembered = Record<string, { spec: PaneSpec; isFull: boolean }>
+
+function rememberedKey(): string {
+  return `last:${run.cwd}`
+}
+
+async function remembered($: Dollar): Promise<Remembered> {
+  const value = await $.store.get(rememberedKey())
+
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Remembered) : {}
+}
+
+// Changes what this folder remembers; a store it cannot write just stays as it was.
+async function remember($: Dollar, change: (last: Remembered) => Remembered): Promise<void> {
+  try {
+    const next = change(await remembered($))
+    if (Object.keys(next).length === 0) await $.store.delete(rememberedKey())
+    else await $.store.set(rememberedKey(), next)
+  } catch {
+    // The store is shared by sessions and may be locked: remembering is best effort.
+  }
+}
+
+// Opens the panes this folder last had, when the session has none of its own
+// yet (a reload keeps the ones it has). A repo since removed is left out.
+async function reopenLast($: Dollar): Promise<void> {
+  if (!run.reopenLast || Object.keys(run.panes).length > 0) return
+  const last = await remembered($)
+  const open = new Set((await $.ui.panes()).map(pane => pane.id))
+  const dirs: string[] = []
+  for (const [id, { spec, isFull }] of Object.entries(last)) {
+    if (open.has(id) || !Array.isArray(spec?.repos) || spec.repos.length === 0) continue
+    const present = await Promise.all(spec.repos.map(repo => $.fs.stat(repo.dir).then(found => found.kind === 'dir', () => false)))
+    if (present.includes(false)) continue
+    await openPane($, id, spec, isFull === true)
+    dirs.push(...spec.repos.map(repo => repo.dir))
+  }
+  if (dirs.length === 0) return
+  run.isDirty = true
+  void refresh($, dirs, true).catch(error => report($, error))
+}
+
 async function openPane($: Dollar, id: string, spec: PaneSpec, isFull: boolean) {
   run.panes[id] = spec
   await update($, panesState, panes => ({ ...panes, [id]: spec }))
@@ -330,6 +376,9 @@ async function runDiffs($: Dollar, args: string): Promise<string> {
     await update($, panesState, panes =>
       Object.fromEntries(Object.entries(panes).filter(([id]) => !ids.includes(id))),
     )
+    await remember($, last => (request.paths.length === 0
+      ? {}
+      : Object.fromEntries(Object.entries(last).filter(([id]) => !ids.includes(id)))))
 
     return [ids.length === 0 ? 'No diffs pane was open.' : `Closed ${ids.length} diffs pane${ids.length > 1 ? 's' : ''}.`, ...notes].join('\n')
   }
@@ -340,6 +389,10 @@ async function runDiffs($: Dollar, args: string): Promise<string> {
     const names = target.spec.repos.map(repo => repo.label).join(' and ')
     lines.push(opened.isPlaced ? `Opened ${names}.` : `${names}: waiting for room (${opened.reason}).`)
   }
+  await remember($, last => ({
+    ...last,
+    ...Object.fromEntries(targets.map(target => [target.id, { spec: target.spec, isFull: request.isFull }])),
+  }))
   run.isDirty = true
   await ensureTimer($)
   void refresh($, targets.flatMap(target => target.spec.repos.map(repo => repo.dir)), true).catch(error => report($, error))
@@ -351,6 +404,7 @@ async function runDiffs($: Dollar, args: string): Promise<string> {
 export const register: Register = (on, options) => {
   const folders = options.default_folders
   run.defaultFolders = typeof folders === 'string' ? folders : ''
+  run.reopenLast = options.reopen_last !== false
 
   on('session.start', async ($, e, next) => {
     run.cwd = e.cwd
@@ -364,6 +418,7 @@ export const register: Register = (on, options) => {
     // A reload stops the old copy's timer; this copy starts its own.
     run.timer = null
     await ensureTimer($)
+    await reopenLast($).catch(error => report($, error))
 
     return next(e)
   })
@@ -386,6 +441,17 @@ export const register: Register = (on, options) => {
     if (WRITES.has(e.tool)) {
       run.isDirty = true
       await ensureTimer($).catch(() => undefined)
+    }
+
+    return result
+  })
+
+  // A pane the person closes is not opened again in the next session.
+  on('ui.close', async ($, e, next) => {
+    const result = await next(e)
+    if (e.origin.kind === 'person') {
+      delete run.panes[e.id]
+      await remember($, last => Object.fromEntries(Object.entries(last).filter(([id]) => id !== e.id)))
     }
 
     return result

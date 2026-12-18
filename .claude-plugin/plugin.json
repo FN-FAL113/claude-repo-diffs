@@ -1,6 +1,6 @@
 {
   "name": "repo-diffs",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "/diffs: panes beside the Claude Code chat with the uncommitted changes of your git repositories, refreshed as files change",
   "author": {
     "name": "Jeff",
@@ -16,6 +16,12 @@
       "title": "Default folders",
       "description": "What /diffs with no folders shows, side by side in one pane: git folders separated by commas, each optionally named as Label=path (relative to the session's folder, ~/..., or absolute). Empty: the repository the session runs in.",
       "default": ""
+    },
+    "reopen_last": {
+      "type": "boolean",
+      "title": "Reopen last panes",
+      "description": "As a session starts, open again the diffs panes that were open when the last session in the same folder ended. Off: /diffs opens them.",
+      "default": true
     }
   }
 }

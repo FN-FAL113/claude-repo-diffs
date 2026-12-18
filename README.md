@@ -46,11 +46,14 @@ Each pane shows, per repository:
 
 A file whose diff is very long shows its counts and a note in place of the diff, so a large lock-file change does not crowd out the rest.
 
+The panes are remembered per folder: a new session started in the same folder opens the panes that were open when you left, and reads git into them at once. `/diffs close`, or closing a pane yourself, stops a pane coming back; the `reopen_last` option turns this off.
+
 ## Options
 
 | Option | Default | What it does |
 |---|---|---|
 | `default_folders` | empty | What `/diffs` with no folders shows, side by side in one pane: folders separated by commas, each optionally named as `Label=path`. Empty: the repository the session runs in. |
+| `reopen_last` | on | As a session starts, open again the panes that were open when the last session in the same folder ended. |
 
 For example, a workspace holding an API and a web app:
 

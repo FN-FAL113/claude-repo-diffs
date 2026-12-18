@@ -422,3 +422,92 @@ test('Refresh reads git even while a hung refresh holds the poll', async ($, on)
   expect(await ui.find({ type: 'Text', text: /^shop-web feature\/x/ })).toBeDefined()
   await ui.unmount()
 })
+
+// The store sessions share, held here so a test can look in it and carry it
+// from one session to the next.
+function sharedStore(on: On, held: Map<string, unknown>) {
+  on('store.get', (_, e) => ({ value: held.get(e.key) }))
+  on('store.set', (_, e) => {
+    held.set(e.key, JSON.parse(JSON.stringify(e.value)))
+
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    held.delete(e.key)
+
+    return { value: undefined }
+  })
+}
+
+// Which folders exist, for the reopen's check that a repo is still there.
+function existing(on: On, dirs: readonly string[]) {
+  on('fs.stat', (_, e) => ({
+    value: { kind: dirs.includes(e.path) ? 'dir' : 'other', size: 0, mtimeMs: 0, isLink: false } as never,
+  }))
+}
+
+const lastPanes = (held: Map<string, unknown>) => Object.keys((held.get('last:/ws') ?? {}) as object).sort()
+
+test('the panes /diffs opens are remembered for the folder, and /diffs close forgets them', BOTH, async ($, on) => {
+  const held = new Map<string, unknown>()
+  world(on)
+  sharedStore(on, held)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+
+  await $.command.run(diffs(''))
+  await $.command.run(diffs(`${WEB} ~/tools`))
+  expect(lastPanes(held)).toEqual(['diffs', paneIdFor(WEB), paneIdFor('/home/u/tools')].sort())
+
+  await $.command.run(diffs('close ~/tools'))
+  expect(lastPanes(held)).toEqual(['diffs', paneIdFor(WEB)].sort())
+
+  await $.command.run(diffs('close'))
+  expect(held.has('last:/ws')).toBe(false)
+})
+
+test('a new session in the folder opens its last panes and reads git into them', async ($, on) => {
+  const held = new Map<string, unknown>([[
+    'last:/ws',
+    {
+      [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] }, isFull: false },
+      // A repo removed since: its pane is left out.
+      [paneIdFor('/ws/gone')]: { spec: { title: 'gone', repos: [{ dir: '/ws/gone', label: 'gone' }] }, isFull: false },
+    },
+  ]])
+  const { open, clock } = world(on)
+  sharedStore(on, held)
+  existing(on, [API, WEB])
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await clock.advance(0)
+
+  expect(open).toEqual([paneIdFor(WEB)])
+  const ui = await $.ui.mount(pane(paneIdFor(WEB), 120))
+  expect(await ui.find({ type: 'Text', text: /^shop-web feature\/x/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a session in another folder opens nothing', async ($, on) => {
+  const held = new Map<string, unknown>([[
+    'last:/ws',
+    { [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] }, isFull: false } },
+  ]])
+  const { open } = world(on)
+  sharedStore(on, held)
+  existing(on, [API, WEB])
+  await $.session.start({ cwd: API, surface: 'terminal', isInteractive: true })
+
+  expect(open).toEqual([])
+})
+
+test('with reopen_last off, a new session opens nothing', { options: { reopen_last: false } }, async ($, on) => {
+  const held = new Map<string, unknown>([[
+    'last:/ws',
+    { [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] }, isFull: false } },
+  ]])
+  const { open } = world(on)
+  sharedStore(on, held)
+  existing(on, [API, WEB])
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+
+  expect(open).toEqual([])
+})

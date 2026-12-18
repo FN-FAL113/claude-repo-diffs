@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, PromptAutocompleteInput, PromptAutocompleteResult } from 'claude-code'
 
-import { labelFor, paneIdFor, parseFolderList, parseRequest, resolvePath } from '../hooks/args'
+import { completionTarget, labelFor, paneIdFor, parseFolderList, parseRequest, resolvePath } from '../hooks/args'
 import { parseDiff, parseStatus } from '../hooks/git'
 
 const API_DIFF = [
@@ -254,4 +254,87 @@ test('/diffs alone, outside a repo and with no default_folders, says what to do'
     'This folder is not a git repository: name folders, as /diffs <folder> ..., or set the default_folders option.',
   )
   expect(open).toEqual([])
+})
+
+test('a /diffs argument being typed names the folder to list and the name begun', () => {
+  const at = (text: string) => {
+    const token = text.split(' ').pop() ?? ''
+
+    return completionTarget(text, text.length - token.length, token, '/ws', '/home/u')
+  }
+
+  expect(at('/diffs sh')).toEqual({ listDir: '/ws', namePrefix: 'sh', textBase: '', isFirstArg: true })
+  expect(at('/diffs a ../x/sh')).toEqual({ listDir: '/x', namePrefix: 'sh', textBase: '../x/', isFirstArg: false })
+  expect(at('/diffs ~/to')).toEqual({ listDir: '/home/u', namePrefix: 'to', textBase: '~/', isFirstArg: true })
+  expect(at('/diffs "sh')).toEqual({ listDir: '/ws', namePrefix: 'sh', textBase: '"', isFirstArg: true })
+  expect(at('/diffs /')).toEqual({ listDir: '/', namePrefix: '', textBase: '/', isFirstArg: true })
+  expect(at('/diffsx sh')).toBeNull()
+  expect(at('look at sh')).toBeNull()
+  expect(completionTarget('/diffs', 0, '/diffs', '/ws', '/home/u')).toBeNull()
+})
+
+// Folders under /ws: a repo, a worktree of it, a plain folder, a file and a
+// hidden folder.
+function folders(on: On) {
+  const dirs: Record<string, { name: string; kind: 'file' | 'dir' }[]> = {
+    '/ws': [
+      { name: 'shop-api', kind: 'dir' },
+      { name: 'shop-web', kind: 'dir' },
+      { name: 'shop-docs', kind: 'dir' },
+      { name: 'shop-notes.txt', kind: 'file' },
+      { name: '.shop-cache', kind: 'dir' },
+    ],
+  }
+  const files: Record<string, string> = {
+    '/ws/shop-api/.git/HEAD': 'ref: refs/heads/main\n',
+    '/ws/shop-web/.git': 'gitdir: /ws/shop-api/.git/worktrees/shop-web\n',
+    '/ws/shop-api/.git/worktrees/shop-web/HEAD': 'ref: refs/heads/feature/x\n',
+  }
+  const kinds: Record<string, 'file' | 'dir'> = {
+    '/ws/shop-api': 'dir', '/ws/shop-web': 'dir', '/ws/shop-docs': 'dir', '/ws/shop-api/.git': 'dir', '/ws/shop-web/.git': 'file',
+  }
+  on('fs.list', (_, e) => ({
+    value: (dirs[e.path] ?? []).map(entry => ({ ...entry, size: 0, mtimeMs: 0, isLink: false })),
+  }))
+  on('fs.stat', (_, e) => {
+    // What a missing path stands as here; the engine's own call rejects.
+    const kind = kinds[e.path] ?? 'other'
+
+    return { value: { kind, size: 0, mtimeMs: 0, isLink: false } as never }
+  })
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+  on('prompt.autocomplete', () => ({ suggestions: [] }))
+}
+
+const typing = (text: string) => {
+  const token = text.split(' ').pop() ?? ''
+
+  return { text, cursor: text.length, token, start: text.length - token.length }
+}
+
+test('/diffs suggests folders as they are typed, repos first with their branch', async ($, on) => {
+  // The test engine runs this event; its typings leave it out.
+  type Autocomplete = { autocomplete: (e: PromptAutocompleteInput) => Promise<PromptAutocompleteResult> }
+  const prompt = $.prompt as unknown as Autocomplete
+  world(on)
+  folders(on)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+
+  const shop = await prompt.autocomplete(typing('/diffs sho'))
+  expect(shop.suggestions).toEqual([
+    { text: 'shop-api', label: 'shop-api', description: 'git · main' },
+    { text: 'shop-web', label: 'shop-web', description: 'git · feature/x' },
+    { text: 'shop-docs/', label: 'shop-docs/', description: 'folder' },
+  ])
+
+  const after = await prompt.autocomplete(typing('/diffs shop-api shop'))
+  expect(after.suggestions.map(row => row.text)).toEqual(['shop-web', 'shop-docs/'])
+
+  const keyword = await prompt.autocomplete(typing('/diffs cl'))
+  expect(keyword.suggestions).toEqual([{ text: 'close', description: 'close the named panes, or all' }])
+
+  const hidden = await prompt.autocomplete(typing('/diffs .sh'))
+  expect(hidden.suggestions).toEqual([{ text: '.shop-cache/', label: '.shop-cache/', description: 'folder' }])
+
+  expect((await prompt.autocomplete(typing('fix the sho'))).suggestions).toEqual([])
 })

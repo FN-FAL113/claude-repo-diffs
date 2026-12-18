@@ -81,3 +81,28 @@ export function parseFolderList(text: string): { label: string | null; path: str
     })
     .filter(entry => entry.path !== '')
 }
+
+// Where a `/diffs` argument being typed points: the folder to list, the start
+// of the name typed in it, and the text kept ahead of each suggested name.
+// Null when the token is not an argument of `/diffs`.
+export type CompletionTarget = { listDir: string; namePrefix: string; textBase: string; isFirstArg: boolean }
+
+const COMMAND_RE = /^\s*\/(?:repo-diffs:)?diffs\s/
+
+export function completionTarget(text: string, start: number, token: string, cwd: string, home: string): CompletionTarget | null {
+  const command = COMMAND_RE.exec(text)
+  if (command === null || start < command[0].length) return null
+
+  const quote = token.startsWith('"') || token.startsWith("'") ? token[0] ?? '' : ''
+  const typed = token.slice(quote.length)
+  const slash = typed.lastIndexOf('/')
+  const dirPart = slash === -1 ? '' : typed.slice(0, slash + 1)
+  const namePrefix = typed.slice(slash + 1)
+  let listDir = cwd
+  if (dirPart !== '') listDir = resolvePath(dirPart, cwd, home)
+  else if (typed === '~') return { listDir: home, namePrefix: '', textBase: `${quote}~/`, isFirstArg: false }
+
+  const isFirstArg = text.slice(command[0].length, start).trim() === ''
+
+  return { listDir, namePrefix, textBase: quote + dirPart, isFirstArg }
+}

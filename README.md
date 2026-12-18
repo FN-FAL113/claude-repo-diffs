@@ -36,7 +36,7 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 | `/diffs close` | Closes every diffs pane. |
 | `/diffs close <folder> ...` | Closes those folders' panes. |
 
-Folders are relative to the session's folder, start with `~/`, or are absolute; quote a path that holds spaces. In the terminal, several panes show as tabs: click a tab to switch. Press `r` (or click Refresh) in a pane to read git again at once.
+Folders are relative to the session's folder, start with `~/`, or are absolute; quote a path that holds spaces. As you type a folder, the typeahead suggests the folders whose name starts with what you typed, git repositories first with their branch; Tab takes one, and a folder that is not a repository ends in `/` so you can go on into it. `close` and `full` are suggested too. In the terminal, several panes show as tabs: click a tab to switch. Press `r` (or click Refresh) in a pane to read git again at once.
 
 Each pane shows, per repository:
 

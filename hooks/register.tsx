@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { FileChange, PaneSpec, RepoSpec, RepoView } from '../types'
-import { labelFor, paneIdFor, parseFolderList, parseRequest, resolvePath } from './args'
+import { completionTarget, labelFor, paneIdFor, parseFolderList, parseRequest, resolvePath, splitArgs } from './args'
 import { parseDiff, parseStatus } from './git'
 
 // The pane `/diffs` opens with no folders: the `default_folders` option's
@@ -13,6 +13,7 @@ const POLL_MS = 5000
 // Columns each repo needs before a pane puts them side by side.
 const COLUMNS_PER_REPO = 60
 const UNTRACKED_SHOWN = 30
+const SUGGESTIONS_SHOWN = 12
 
 // Tools whose call can change a working tree.
 const WRITES = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash'])
@@ -71,6 +72,79 @@ async function topLevel($: Dollar, dir: string): Promise<{ dir: string } | { err
   } catch {
     return { error: 'no such folder' }
   }
+}
+
+// The branch a repo's HEAD names, read from its files: `.git` is a folder, or
+// in a worktree a file naming the folder. Null when the folder is no repo.
+async function headBranch($: Dollar, dir: string): Promise<string | null> {
+  try {
+    const dotGit = await $.fs.stat(`${dir}/.git`)
+    if (dotGit.kind === 'other') return null
+    let gitDir = `${dir}/.git`
+    if (dotGit.kind === 'file') {
+      const pointer = (await $.fs.read(gitDir)).trim().replace(/^gitdir:\s*/, '')
+      gitDir = pointer.startsWith('/') ? pointer : resolvePath(pointer, dir, '')
+    }
+    const head = (await $.fs.read(`${gitDir}/HEAD`)).trim()
+
+    return head.startsWith('ref: refs/heads/') ? head.slice('ref: refs/heads/'.length) : 'detached'
+  } catch {
+    return null
+  }
+}
+
+// Typeahead rows for a `/diffs` argument: the keywords, then the folders whose
+// name starts with what is typed, git repos first, each with its branch.
+async function suggestFolders($: Dollar, text: string, start: number, token: string) {
+  const home = (await $.env.get('HOME')) ?? ''
+  const target = completionTarget(text, start, token, run.cwd, home)
+  if (target === null) return []
+
+  const lower = target.namePrefix.toLowerCase()
+  const keywords = target.textBase === ''
+    ? (target.isFirstArg ? ['close', 'full'] : ['full']).filter(word => word.startsWith(lower) && word !== lower)
+    : []
+  const taken = new Set(splitArgs(text.slice(0, start)).slice(1))
+
+  let entries: { name: string; kind: string; isLink: boolean }[] = []
+  try {
+    entries = await $.fs.list(target.listDir)
+  } catch {
+    entries = []
+  }
+  const names = entries
+    .filter(entry => entry.kind === 'dir' || entry.isLink)
+    .map(entry => entry.name)
+    .filter(name => name.toLowerCase().startsWith(lower))
+    .filter(name => !name.startsWith('.') || lower.startsWith('.'))
+    .filter(name => !taken.has(target.textBase + name))
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 40)
+
+  const dirOf = (name: string) => (target.listDir === '/' ? `/${name}` : `${target.listDir}/${name}`)
+  const found = await Promise.all(names.map(async name => {
+    const branch = await headBranch($, dirOf(name))
+    if (branch !== null) return { name, branch, isDir: true }
+    if (entries.find(entry => entry.name === name)?.kind === 'dir') return { name, branch, isDir: true }
+    const linked = await $.fs.stat(dirOf(name)).catch(() => null)
+
+    return { name, branch, isDir: linked?.kind === 'dir' }
+  }))
+  const folders = found
+    .filter(folder => folder.isDir)
+    .sort((a, b) => Number(b.branch !== null) - Number(a.branch !== null))
+    .slice(0, SUGGESTIONS_SHOWN)
+    .map(folder => folder.branch !== null
+      ? { text: target.textBase + folder.name, label: folder.name, description: `git · ${folder.branch}` }
+      : { text: `${target.textBase}${folder.name}/`, label: `${folder.name}/`, description: 'folder' })
+
+  return [
+    ...keywords.map(word => ({
+      text: word,
+      description: word === 'close' ? 'close the named panes, or all' : 'open in the whole window',
+    })),
+    ...folders,
+  ]
 }
 
 async function loadRepo($: Dollar, dir: string): Promise<Omit<RepoView, 'changedAt'>> {
@@ -225,6 +299,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'diffs',
       description: 'Uncommitted changes in panes: /diffs [folder ...] [full], /diffs close [folder ...]',
+      argumentHint: '[folder ...] [full] | close [folder ...]',
     })
     $.clock.every(1000, () => {
       void tick($).catch(() => undefined)
@@ -237,6 +312,14 @@ export const register: Register = (on, options) => {
     text: await runDiffs($, e.args),
     isTextDisplayOnly: true,
   }))
+
+  // Folder names as `/diffs` arguments are typed.
+  on('prompt.autocomplete', async ($, e, next) => {
+    const mine = await suggestFolders($, e.text, e.start, e.token).catch(() => [])
+    if (mine.length === 0) return next(e)
+
+    return { suggestions: [...(await next(e)).suggestions, ...mine] }
+  })
 
   on('tool.call', async ($, e, next) => {
     const result = await next(e)

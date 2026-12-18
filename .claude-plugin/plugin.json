@@ -1,6 +1,6 @@
 {
   "name": "repo-diffs",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "/diffs: panes beside the Claude Code chat with the uncommitted changes of your git repositories, refreshed as files change",
   "author": {
     "name": "Jeff",

@@ -108,6 +108,8 @@ function world(on: On) {
   const clock = mock.clock(on)
   mock.env(on, { HOME: '/home/u' })
   const open: string[] = []
+  // While `hangs`, a git status never ends, as a stuck call would.
+  const control = { hangs: false }
   on('command.register', () => ({ value: { command: 'diffs' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.open', (_, e) => {
@@ -124,6 +126,7 @@ function world(on: On) {
     value: open.map(id => ({ id, title: id, isShown: true, isFocused: false, isPlaced: true })),
   }))
   on('process.run', (_, e) => {
+    if (control.hangs && e.argv.includes('status')) return new Promise<never>(() => undefined)
     const cwd = e.init?.cwd ?? ''
     const ok = (stdout: string) => ({
       value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
@@ -142,7 +145,7 @@ function world(on: On) {
     return ok(repo === API ? API_DIFF : repo === WEB ? WEB_DIFF : '')
   })
 
-  return { open, clock }
+  return { open, clock, control }
 }
 
 const diffs = (args: string) => ({
@@ -386,4 +389,36 @@ test('after /clear empties the state, open panes keep their repos and keep refre
   const both = await $.ui.mount(pane('diffs', 160))
   expect(await both.find({ type: 'Text', text: /^API main/ })).toBeDefined()
   await both.unmount()
+})
+
+test('a refresh that hangs is passed by the next after 30 s, and Refresh never waits on it', async ($, on) => {
+  const { clock, control } = world(on)
+  control.hangs = true
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await $.command.run(diffs(WEB))
+  await clock.advance(10000)
+
+  const ui = await $.ui.mount(pane(paneIdFor(WEB), 120))
+  expect(await ui.find({ type: 'Text', text: /^Reading git/ })).toBeDefined()
+  await ui.unmount()
+
+  control.hangs = false
+  await clock.advance(25000)
+  const after = await $.ui.mount(pane(paneIdFor(WEB), 120))
+  expect(await after.find({ type: 'Text', text: /^shop-web feature\/x/ })).toBeDefined()
+  await after.unmount()
+})
+
+test('Refresh reads git even while a hung refresh holds the poll', async ($, on) => {
+  const { clock, control } = world(on)
+  control.hangs = true
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await $.command.run(diffs(WEB))
+  await clock.advance(2000)
+  control.hangs = false
+
+  const ui = await $.ui.mount(pane(paneIdFor(WEB), 120))
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ type: 'Text', text: /^shop-web feature\/x/ })).toBeDefined()
+  await ui.unmount()
 })

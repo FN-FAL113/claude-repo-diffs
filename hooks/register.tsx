@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { FileChange, PaneSpec, RepoSpec, RepoView } from '../types'
 import { completionTarget, labelFor, paneIdFor, parseFolderList, parseRequest, resolvePath, splitArgs } from './args'
@@ -10,6 +10,9 @@ import { parseDiff, parseStatus } from './git'
 const DEFAULT_PANE = 'diffs'
 const MAX_PANES = 8
 const POLL_MS = 5000
+const TICK_MS = 1000
+// A refresh still running after this long is taken as hung: the next starts.
+const STUCK_MS = 30000
 // Columns each repo needs before a pane puts them side by side.
 const COLUMNS_PER_REPO = 60
 const UNTRACKED_SHOWN = 30
@@ -34,8 +37,15 @@ const run = {
   // The `default_folders` option, as `register` received it.
   defaultFolders: '',
   isDirty: true,
-  isRunning: false,
+  // The refresh under way, if any: its number and when it started.
+  running: null as { id: number; startedAt: number } | null,
+  runs: 0,
   lastRun: 0,
+  // The poll timer and when it last fired: one that stopped firing is started again.
+  timer: null as Timer | null,
+  lastTick: 0,
+  // The last refresh failure shown, so the same one is not shown again.
+  lastError: '',
   // What each pane shows, mirrored from `panesState`: `/clear` starts the
   // session's state over while the panes stay open, and this copy outlasts it.
   panes: {} as Record<string, PaneSpec>,
@@ -170,16 +180,27 @@ async function loadRepo($: Dollar, dir: string): Promise<Omit<RepoView, 'changed
   }
 }
 
+// Says once, by toast, why refreshes fail, until one succeeds again.
+function report($: Dollar, error: unknown): void {
+  const text = error instanceof Error ? error.message : String(error)
+  if (text === run.lastError) return
+  run.lastError = text
+  $.ui.toast(`/diffs could not refresh: ${text}`, { timeoutMs: 8000 })
+}
+
 // Reads each folder again and stores the ones whose changes moved. Only
-// folders some pane still names are kept.
-async function refresh($: Dollar, dirs: readonly string[]): Promise<void> {
-  if (run.isRunning || dirs.length === 0) return
-  run.isRunning = true
+// folders some pane still names are kept. One refresh runs at a time, unless
+// `isForced` (the Refresh button) or the one under way has hung.
+async function refresh($: Dollar, dirs: readonly string[], isForced = false): Promise<void> {
+  if (dirs.length === 0) return
+  const startedAt = await $.clock.now()
+  if (run.running !== null && !isForced && startedAt - run.running.startedAt < STUCK_MS) return
+  const id = ++run.runs
+  run.running = { id, startedAt }
   run.isDirty = false
   try {
     const loaded = await Promise.all([...new Set(dirs)].map(dir => loadRepo($, dir)))
     const now = await $.clock.now()
-    run.lastRun = now
     const signatures = Object.fromEntries(loaded.map(view => [view.dir, JSON.stringify(view)]))
 
     const panes = await specs($)
@@ -195,8 +216,13 @@ async function refresh($: Dollar, dirs: readonly string[]): Promise<void> {
       return { ...kept, ...Object.fromEntries(changed) }
     })
     Object.assign(run.signatures, signatures)
+    run.lastRun = now
+    run.lastError = ''
+  } catch (error) {
+    run.isDirty = true
+    report($, error)
   } finally {
-    run.isRunning = false
+    if (run.running?.id === id) run.running = null
   }
 }
 
@@ -221,10 +247,21 @@ async function openDirs($: Dollar): Promise<string[]> {
 }
 
 async function tick($: Dollar): Promise<void> {
-  if (run.isRunning) return
   const now = await $.clock.now()
+  run.lastTick = now
   if (!run.isDirty && now - run.lastRun < POLL_MS) return
   await refresh($, await openDirs($))
+}
+
+// Starts the poll timer, or starts it again when it has stopped firing.
+async function ensureTimer($: Dollar): Promise<void> {
+  const now = await $.clock.now()
+  if (run.timer !== null && now - run.lastTick < 3 * TICK_MS) return
+  run.timer?.cancel()
+  run.lastTick = now
+  run.timer = $.clock.every(TICK_MS, () => {
+    void tick($).catch(error => report($, error))
+  })
 }
 
 async function openPane($: Dollar, id: string, spec: PaneSpec, isFull: boolean) {
@@ -304,7 +341,8 @@ async function runDiffs($: Dollar, args: string): Promise<string> {
     lines.push(opened.isPlaced ? `Opened ${names}.` : `${names}: waiting for room (${opened.reason}).`)
   }
   run.isDirty = true
-  void refresh($, targets.flatMap(target => target.spec.repos.map(repo => repo.dir))).catch(() => undefined)
+  await ensureTimer($)
+  void refresh($, targets.flatMap(target => target.spec.repos.map(repo => repo.dir)), true).catch(error => report($, error))
   if (targets.length > 1) lines.push('Each folder has its own pane; switch between them on the tabs.')
 
   return [...lines, ...notes].join('\n') || 'Nothing to open.'
@@ -323,9 +361,9 @@ export const register: Register = (on, options) => {
       description: 'Uncommitted changes in panes: /diffs [folder ...] [full], /diffs close [folder ...]',
       argumentHint: '[folder ...] [full] | close [folder ...]',
     })
-    $.clock.every(1000, () => {
-      void tick($).catch(() => undefined)
-    })
+    // A reload stops the old copy's timer; this copy starts its own.
+    run.timer = null
+    await ensureTimer($)
 
     return next(e)
   })
@@ -345,7 +383,10 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     const result = await next(e)
-    if (WRITES.has(e.tool)) run.isDirty = true
+    if (WRITES.has(e.tool)) {
+      run.isDirty = true
+      await ensureTimer($).catch(() => undefined)
+    }
 
     return result
   })
@@ -439,10 +480,12 @@ export const register: Register = (on, options) => {
           <Text dimColor wrap="truncate-end">
             {changedAt === 0 ? 'Reading git…' : `Changed ${clock(changedAt)} · checks every 5 s`}
           </Text>
-          <Button key="refresh" label="Refresh" hotkey="r" onPress={() => {
+          <Button key="refresh" label="Refresh" hotkey="r" onPress={async () => {
               run.isDirty = true
+              run.lastError = ''
+              await ensureTimer($)
 
-              return refresh($, spec.repos.map(repo => repo.dir))
+              return refresh($, spec.repos.map(repo => repo.dir), true)
             }} />
         </Box>
         <Box overflowY="scroll" flexDirection={isSideBySide ? 'row' : 'column'} gap={isSideBySide ? 3 : 1}>

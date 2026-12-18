@@ -105,7 +105,7 @@ const WEB = '/ws/shop-web'
 
 // The world beneath the mod: three repos under /ws, panes kept in a list.
 function world(on: On) {
-  mock.clock(on)
+  const clock = mock.clock(on)
   mock.env(on, { HOME: '/home/u' })
   const open: string[] = []
   on('command.register', () => ({ value: { command: 'diffs' } }))
@@ -142,7 +142,7 @@ function world(on: On) {
     return ok(repo === API ? API_DIFF : repo === WEB ? WEB_DIFF : '')
   })
 
-  return open
+  return { open, clock }
 }
 
 const diffs = (args: string) => ({
@@ -172,7 +172,7 @@ function pane(requestId: string, bodyColumns: number) {
 const BOTH = { options: { default_folders: 'API=shop-api, Web app=shop-web' } }
 
 test('/diffs alone opens the default_folders side by side, wide or narrow', BOTH, async ($, on) => {
-  const open = world(on)
+  const { open } = world(on)
   await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
 
   const ran = await $.command.run(diffs(''))
@@ -195,7 +195,7 @@ test('/diffs alone opens the default_folders side by side, wide or narrow', BOTH
 })
 
 test('/diffs with folders opens a pane per repo and says which are not repos', async ($, on) => {
-  const open = world(on)
+  const { open } = world(on)
   await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
 
   const ran = await $.command.run(
@@ -225,7 +225,7 @@ test('/diffs with folders opens a pane per repo and says which are not repos', a
 })
 
 test('/diffs close closes one folder\'s pane, or all of them', BOTH, async ($, on) => {
-  const open = world(on)
+  const { open } = world(on)
   await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
   await $.command.run(diffs(''))
   await $.command.run(diffs(`${WEB} ~/tools`))
@@ -239,7 +239,7 @@ test('/diffs close closes one folder\'s pane, or all of them', BOTH, async ($, o
 })
 
 test('/diffs alone, with no default_folders, shows the repo the session runs in', async ($, on) => {
-  const open = world(on)
+  const { open } = world(on)
   await $.session.start({ cwd: `${WEB}/src`, surface: 'terminal', isInteractive: true })
 
   expect((await $.command.run(diffs(''))).text).toBe('Opened shop-web.')
@@ -247,7 +247,7 @@ test('/diffs alone, with no default_folders, shows the repo the session runs in'
 })
 
 test('/diffs alone, outside a repo and with no default_folders, says what to do', async ($, on) => {
-  const open = world(on)
+  const { open } = world(on)
   await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
 
   expect((await $.command.run(diffs(''))).text).toBe(
@@ -337,4 +337,53 @@ test('/diffs suggests folders as they are typed, repos first with their branch',
   expect(hidden.suggestions).toEqual([{ text: '.shop-cache/', label: '.shop-cache/', description: 'folder' }])
 
   expect((await prompt.autocomplete(typing('fix the sho'))).suggestions).toEqual([])
+})
+
+// The session's state, held here so a test can start it over as /clear does.
+function sessionState(on: On) {
+  const values = new Map<string, { value: unknown; version: number }>()
+  on('state.get', (_, e) => ({ value: values.get(e.key) ?? { value: undefined, version: 0 } }))
+  on('state.set', (_, e) => {
+    const version = values.get(e.key)?.version ?? 0
+    if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } }
+    values.set(e.key, { value: e.value, version: version + 1 })
+
+    return { value: { isSet: true, version: version + 1 } }
+  })
+
+  // An atom stores its value wrapped with its shape tag.
+  const keys = (key: string) => Object.keys((values.get(key)?.value as { value?: object } | undefined)?.value ?? {})
+
+  return { clear: () => values.clear(), keys }
+}
+
+test('after /clear empties the state, open panes keep their repos and keep refreshing', BOTH, async ($, on) => {
+  const { open, clock } = world(on)
+  const state = sessionState(on)
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await $.command.run(diffs(''))
+  await $.command.run(diffs(WEB))
+  await clock.advance(0)
+  expect(open).toEqual(['diffs', paneIdFor(WEB)])
+
+  // What /clear does: the session's state starts over, the panes stay open.
+  state.clear()
+
+  const early = await $.ui.mount(pane(paneIdFor(WEB), 120))
+  expect(await early.find({ type: 'Text', text: /lost what it showed/ })).toBeUndefined()
+  expect(await early.find({ type: 'Text', text: /^shop-web$/ })).toBeDefined()
+  await early.unmount()
+
+  // The timer's next check reads git again, with no press of Refresh.
+  await clock.advance(6000)
+  expect(state.keys('panes').sort()).toEqual(['diffs', paneIdFor(WEB)].sort())
+
+  const web = await $.ui.mount(pane(paneIdFor(WEB), 120))
+  expect(await web.find({ type: 'Text', text: /^shop-web feature\/x/ })).toBeDefined()
+  expect(await web.find({ type: 'Text', text: /src\/page\.tsx/ })).toBeDefined()
+  await web.unmount()
+
+  const both = await $.ui.mount(pane('diffs', 160))
+  expect(await both.find({ type: 'Text', text: /^API main/ })).toBeDefined()
+  await both.unmount()
 })

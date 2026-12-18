@@ -36,6 +36,9 @@ const run = {
   isDirty: true,
   isRunning: false,
   lastRun: 0,
+  // What each pane shows, mirrored from `panesState`: `/clear` starts the
+  // session's state over while the panes stay open, and this copy outlasts it.
+  panes: {} as Record<string, PaneSpec>,
   signatures: {} as Record<string, string>,
 }
 
@@ -177,29 +180,42 @@ async function refresh($: Dollar, dirs: readonly string[]): Promise<void> {
     const loaded = await Promise.all([...new Set(dirs)].map(dir => loadRepo($, dir)))
     const now = await $.clock.now()
     run.lastRun = now
-    const changed: Record<string, RepoView> = {}
-    for (const view of loaded) {
-      const signature = JSON.stringify(view)
-      if (run.signatures[view.dir] === signature) continue
-      run.signatures[view.dir] = signature
-      changed[view.dir] = { ...view, changedAt: now }
-    }
+    const signatures = Object.fromEntries(loaded.map(view => [view.dir, JSON.stringify(view)]))
 
-    const panes = await read($, panesState)
+    const panes = await specs($)
     const named = new Set(Object.values(panes).flatMap(pane => pane.repos.map(repo => repo.dir)))
     await update($, reposState, repos => {
       const kept = Object.fromEntries(Object.entries(repos).filter(([dir]) => named.has(dir)))
+      // A view the state no longer holds (after `/clear`) is stored again,
+      // changed or not.
+      const changed = loaded
+        .filter(view => run.signatures[view.dir] !== signatures[view.dir] || repos[view.dir] === undefined)
+        .map(view => [view.dir, { ...view, changedAt: now }] as const)
 
-      return { ...kept, ...changed }
+      return { ...kept, ...Object.fromEntries(changed) }
     })
+    Object.assign(run.signatures, signatures)
   } finally {
     run.isRunning = false
   }
 }
 
+// What each pane shows. `/clear` empties the session's state but leaves the
+// panes open: a spec only the module's copy still holds is written back.
+async function specs($: Dollar): Promise<Record<string, PaneSpec>> {
+  const stored = await read($, panesState)
+  const lost = Object.keys(run.panes).filter(id => stored[id] === undefined)
+  if (lost.length === 0) return { ...run.panes, ...stored }
+
+  return update($, panesState, panes => ({
+    ...Object.fromEntries(lost.map(id => [id, run.panes[id] as PaneSpec])),
+    ...panes,
+  }))
+}
+
 // The folders of the panes that are open now.
 async function openDirs($: Dollar): Promise<string[]> {
-  const [open, panes] = await Promise.all([$.ui.panes(), read($, panesState)])
+  const [open, panes] = await Promise.all([$.ui.panes(), specs($)])
 
   return open.flatMap(pane => panes[pane.id]?.repos.map(repo => repo.dir) ?? [])
 }
@@ -212,6 +228,7 @@ async function tick($: Dollar): Promise<void> {
 }
 
 async function openPane($: Dollar, id: string, spec: PaneSpec, isFull: boolean) {
+  run.panes[id] = spec
   await update($, panesState, panes => ({ ...panes, [id]: spec }))
 
   return $.ui.open(isFull ? { id, title: spec.title, placement: 'full' } : { id, title: spec.title })
@@ -269,7 +286,10 @@ async function runDiffs($: Dollar, args: string): Promise<string> {
   if (request.action === 'close') {
     const open = await $.ui.panes()
     const ids = request.paths.length === 0 ? open.map(pane => pane.id) : targets.map(target => target.id)
-    for (const id of ids) await $.ui.close({ id })
+    for (const id of ids) {
+      await $.ui.close({ id })
+      delete run.panes[id]
+    }
     await update($, panesState, panes =>
       Object.fromEntries(Object.entries(panes).filter(([id]) => !ids.includes(id))),
     )
@@ -296,6 +316,8 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     run.cwd = e.cwd
+    // A reload starts the module's copy over; the session's state still holds it.
+    run.panes = { ...(await read($, panesState)), ...run.panes }
     await $.command.register({
       name: 'diffs',
       description: 'Uncommitted changes in panes: /diffs [folder ...] [full], /diffs close [folder ...]',
@@ -332,7 +354,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane' }, async ($, e) => {
     const { Box, Button, Code, Text } = $.ui.resolve(e)
     const [panes, repos] = await Promise.all([read($, panesState), read($, reposState)])
-    const spec = panes[e.requestId]
+    const spec = panes[e.requestId] ?? run.panes[e.requestId]
     if (spec === undefined) {
       return <Text dimColor>This pane lost what it showed. Run /diffs again.</Text>
     }

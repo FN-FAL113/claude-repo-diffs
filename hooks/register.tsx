@@ -267,8 +267,9 @@ async function ensureTimer($: Dollar): Promise<void> {
 }
 
 // The panes last open in each folder sessions start in, kept across sessions
-// under `last:<folder>`, so the next session there opens them again.
-type Remembered = Record<string, { spec: PaneSpec; isFull: boolean }>
+// under `last:<folder>`, so the next session there opens them again, beside
+// the chat: a pane opened full is not given the whole window unasked.
+type Remembered = Record<string, { spec: PaneSpec }>
 
 function rememberedKey(): string {
   return `last:${run.cwd}`
@@ -298,11 +299,11 @@ async function reopenLast($: Dollar): Promise<void> {
   const last = await remembered($)
   const open = new Set((await $.ui.panes()).map(pane => pane.id))
   const dirs: string[] = []
-  for (const [id, { spec, isFull }] of Object.entries(last)) {
+  for (const [id, { spec }] of Object.entries(last)) {
     if (open.has(id) || !Array.isArray(spec?.repos) || spec.repos.length === 0) continue
     const present = await Promise.all(spec.repos.map(repo => $.fs.stat(repo.dir).then(found => found.kind === 'dir', () => false)))
     if (present.includes(false)) continue
-    await openPane($, id, spec, isFull === true)
+    await openPane($, id, spec, false)
     dirs.push(...spec.repos.map(repo => repo.dir))
   }
   if (dirs.length === 0) return
@@ -391,7 +392,7 @@ async function runDiffs($: Dollar, args: string): Promise<string> {
   }
   await remember($, last => ({
     ...last,
-    ...Object.fromEntries(targets.map(target => [target.id, { spec: target.spec, isFull: request.isFull }])),
+    ...Object.fromEntries(targets.map(target => [target.id, { spec: target.spec }])),
   }))
   run.isDirty = true
   await ensureTimer($)

@@ -4,7 +4,7 @@ A [Claude Code](https://github.com/anthropics/claude-code) mod that shows the un
 
 Claude Code's own `/diff` reads only the repository a session started in. `repo-diffs` is for sessions that span several repositories: a folder holding a backend and a frontend side by side, or a repository and its worktrees.
 
-![repo-diffs demo: folder names autocomplete after /diffs, which opens a pane per repository beside the chat](demo/diffs-demo.gif)
+![repo-diffs demo: folder names autocomplete after /diffs, which opens a pane per repository beside the chat; after a restart in the same folder the panes reopen by themselves](demo/diffs-demo.gif)
 
 The demo is also in [`demo/diffs-demo.mp4`](demo/diffs-demo.mp4).
 

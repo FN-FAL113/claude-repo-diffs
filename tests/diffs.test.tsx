@@ -110,10 +110,13 @@ function world(on: On) {
   const open: string[] = []
   // While `hangs`, a git status never ends, as a stuck call would.
   const control = { hangs: false }
+  // How each pane was last asked to open: `full`, or `dock` beside the chat.
+  const placements: Record<string, string> = {}
   on('command.register', () => ({ value: { command: 'diffs' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.open', (_, e) => {
     if (!open.includes(e.id)) open.push(e.id)
+    placements[e.id] = e.placement ?? 'dock'
 
     return { value: { isPlaced: true } }
   })
@@ -145,7 +148,7 @@ function world(on: On) {
     return ok(repo === API ? API_DIFF : repo === WEB ? WEB_DIFF : '')
   })
 
-  return { open, clock, control }
+  return { open, clock, control, placements }
 }
 
 const diffs = (args: string) => ({
@@ -469,9 +472,9 @@ test('a new session in the folder opens its last panes and reads git into them',
   const held = new Map<string, unknown>([[
     'last:/ws',
     {
-      [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] }, isFull: false },
+      [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] } },
       // A repo removed since: its pane is left out.
-      [paneIdFor('/ws/gone')]: { spec: { title: 'gone', repos: [{ dir: '/ws/gone', label: 'gone' }] }, isFull: false },
+      [paneIdFor('/ws/gone')]: { spec: { title: 'gone', repos: [{ dir: '/ws/gone', label: 'gone' }] } },
     },
   ]])
   const { open, clock } = world(on)
@@ -489,7 +492,7 @@ test('a new session in the folder opens its last panes and reads git into them',
 test('a session in another folder opens nothing', async ($, on) => {
   const held = new Map<string, unknown>([[
     'last:/ws',
-    { [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] }, isFull: false } },
+    { [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] } } },
   ]])
   const { open } = world(on)
   sharedStore(on, held)
@@ -502,7 +505,7 @@ test('a session in another folder opens nothing', async ($, on) => {
 test('with reopen_last off, a new session opens nothing', { options: { reopen_last: false } }, async ($, on) => {
   const held = new Map<string, unknown>([[
     'last:/ws',
-    { [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] }, isFull: false } },
+    { [paneIdFor(WEB)]: { spec: { title: 'shop-web', repos: [{ dir: WEB, label: 'shop-web' }] } } },
   ]])
   const { open } = world(on)
   sharedStore(on, held)
@@ -510,4 +513,32 @@ test('with reopen_last off, a new session opens nothing', { options: { reopen_la
   await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
 
   expect(open).toEqual([])
+})
+
+test('a pane opened full comes back beside the chat', async ($, on) => {
+  const held = new Map<string, unknown>()
+  const { placements } = world(on)
+  sharedStore(on, held)
+  existing(on, [API, WEB])
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+  await $.command.run(diffs(`full ${API}`))
+  expect(placements[paneIdFor(API)]).toBe('full')
+  expect(held.get('last:/ws')).toEqual({
+    [paneIdFor(API)]: { spec: { title: 'shop-api', repos: [{ dir: API, label: 'shop-api' }] } },
+  })
+})
+
+test('a remembered pane reopens beside the chat', async ($, on) => {
+  const held = new Map<string, unknown>([[
+    'last:/ws',
+    // What 0.5.0 stored for a pane opened full.
+    { [paneIdFor(API)]: { spec: { title: 'shop-api', repos: [{ dir: API, label: 'shop-api' }] }, isFull: true } },
+  ]])
+  const { open, placements } = world(on)
+  sharedStore(on, held)
+  existing(on, [API, WEB])
+  await $.session.start({ cwd: '/ws', surface: 'terminal', isInteractive: true })
+
+  expect(open).toEqual([paneIdFor(API)])
+  expect(placements[paneIdFor(API)]).toBe('dock')
 })
